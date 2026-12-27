@@ -4,6 +4,7 @@ import asyncio
 import socket
 import logging
 from collections import OrderedDict
+from datetime import datetime, timezone, timedelta
 
 import aiohttp
 from dotenv import load_dotenv
@@ -23,18 +24,23 @@ API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH")
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 SOURCE_CHAT_ID = int(os.getenv("SOURCE_CHAT_ID", "0"))
-DESTINATION_CHAT_ID = int(os.getenv("DESTINATION_CHAT_ID", "0"))
+FREE_GROUP_ID = int(os.getenv("FREE_GROUP_ID", "0"))
+PREMIUM_GROUP_ID = int(os.getenv("PREMIUM_GROUP_ID", "0"))
 SESSION_STRING = os.getenv("SESSION_STRING")
 
 if not all([API_ID, API_HASH, BOT_TOKEN, SOURCE_CHAT_ID,
-            DESTINATION_CHAT_ID, SESSION_STRING]):
+            FREE_GROUP_ID, PREMIUM_GROUP_ID, SESSION_STRING]):
     raise ValueError("Missing configuration. Check your environment variables.")
 
 BOT_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 MAX_TRACKED_MESSAGES = 1000
+IST = timezone(timedelta(hours=5, minutes=30))
 
-# Source message ID -> destination message ID (bounded to prevent memory growth)
+# source_msg_id -> {dest_chat_id: dest_msg_id}
 forwarded_call_map = OrderedDict()
+
+# Tracks the IST date when the 1st option call was sent to FREE_GROUP_ID
+first_call_date = None
 
 # Logging
 logging.basicConfig(
@@ -43,17 +49,21 @@ logging.basicConfig(
 )
 
 
+def get_today_ist():
+    return datetime.now(IST).date()
+
+
 # --------------------------------------------------
-# PRE-COMPILED REGEX PATTERNS (FOR SPEED)
+# PRE-COMPILED REGEX PATTERNS (0 MS SPEED)
 # --------------------------------------------------
 
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 
-INDEX_RE = re.compile(
-    r"\b(SENSEX|NIFTY|BANKNIFTY|FINNIFTY|MIDCPNIFTY|BANKEX)\b",
+# 1. Main Trade Call detection (Index Options + Stock Options)
+STRIKE_OPTION_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:CE|PE)\b",
     re.IGNORECASE
 )
-OPTION_TYPE_RE = re.compile(r"\b(CE|PE)\b", re.IGNORECASE)
 ENTRY_RE = re.compile(
     r"\b(buy|sell|cmp|entry|above|below|around|near)\b",
     re.IGNORECASE
@@ -70,11 +80,34 @@ CALL_LINE_RE = re.compile(
     re.IGNORECASE
 )
 
+# 2. Inline cutoff for disclaimers/links at the bottom of valid calls/replies
 JUNK_CUTOFF_RE = re.compile(
     r"(?:https?://|www\.|\b(?:"
     r"for\s+risk|risk\s+disclosures?|disclosures?|disclaimers?"
     r"|mitc|investor\s+charter|sebi|website|join|channel|visit\s+(?:our|my)"
     r")\b)",
+    re.IGNORECASE
+)
+
+# 3. Promo, screenshot requests, handles, & performance recaps (BLOCK)
+PROMO_OR_RECAP_RE = re.compile(
+    r"(?:@\w+|https?://|www\.|\b(?:"
+    r"screenshots?|review|bhejo|performance|since\s+morning"
+    r"|trades?\s+given|all\s+\d*\s*trades?\s+hit"
+    r"|profit(?:/loss)?\s+you\s+book|send\s+screenshot"
+    r"|join|channel|website|dm\b|contact|fee|offer|discount"
+    r"|premium\s+(?:group|channel|plan|service|membership)"
+    r")\b)",
+    re.IGNORECASE
+)
+
+# 4. Standalone Market Commentary (ALLOW if not promo/recap)
+COMMENTARY_RE = re.compile(
+    r"\b("
+    r"market|movement|support|resistance|breakout|sideways|volatile"
+    r"|capital\s+protection|no\s+trade|new\s+trade|avoid|wait\s+for"
+    r"|limited\s+risk|buffer|spike"
+    r")\b",
     re.IGNORECASE
 )
 
@@ -104,53 +137,11 @@ def _close_unclosed_html_tags(text):
     return text
 
 
-def clean_call(message_html, is_reply=False):
+def _clean_lines_with_cutoff(message_html):
     """
-    Extracts only the core option call lines while preserving original
-    Telegram formatting (bold, italic, etc.) and blank-line spacing.
-    For replies to tracked calls, keeps the update text and trims any
-    promo/link/disclaimer text from the point it starts.
+    Preserves formatting and blank lines while trimming inline
+    disclaimers/links from the point they start.
     """
-    if not message_html:
-        return None
-
-    plain_full = HTML_TAG_RE.sub("", message_html).strip()
-    if not plain_full:
-        return None
-
-    # 1. Handle replies to already-forwarded calls (e.g., "SL Update 00", "Target 1 hit")
-    if is_reply:
-        kept_reply_lines = []
-        for raw_line in message_html.splitlines():
-            plain_line = HTML_TAG_RE.sub("", raw_line).strip()
-
-            if not plain_line:
-                if kept_reply_lines:
-                    kept_reply_lines.append("")
-                continue
-
-            cleaned_line = JUNK_CUTOFF_RE.split(raw_line, maxsplit=1)[0].rstrip()
-
-            if HTML_TAG_RE.sub("", cleaned_line).strip():
-                kept_reply_lines.append(cleaned_line)
-
-        while kept_reply_lines and kept_reply_lines[-1] == "":
-            kept_reply_lines.pop()
-
-        if not kept_reply_lines:
-            return None
-
-        return _close_unclosed_html_tags("\n".join(kept_reply_lines))
-
-    # 2. For new messages, verify it's an actual option call
-    if not (
-        INDEX_RE.search(plain_full)
-        and OPTION_TYPE_RE.search(plain_full)
-        and ENTRY_RE.search(plain_full)
-    ):
-        return None
-
-    # 3. Whitelist only lines that belong to the trade setup, preserving blank lines
     kept_lines = []
     for raw_line in message_html.splitlines():
         plain_line = HTML_TAG_RE.sub("", raw_line).strip()
@@ -161,12 +152,8 @@ def clean_call(message_html, is_reply=False):
             continue
 
         cleaned_line = JUNK_CUTOFF_RE.split(raw_line, maxsplit=1)[0].rstrip()
-        cleaned_plain = HTML_TAG_RE.sub("", cleaned_line).strip()
 
-        if not cleaned_plain:
-            continue
-
-        if CALL_LINE_RE.search(cleaned_plain):
+        if HTML_TAG_RE.sub("", cleaned_line).strip():
             kept_lines.append(cleaned_line)
 
     while kept_lines and kept_lines[-1] == "":
@@ -176,6 +163,71 @@ def clean_call(message_html, is_reply=False):
         return None
 
     return _close_unclosed_html_tags("\n".join(kept_lines))
+
+
+def clean_call(message_html, is_reply=False):
+    """
+    Returns (cleaned_text, msg_type) where msg_type is:
+      - "reply"      : Reply to a tracked call (Active, Wait, SL, Exit, Price ticks)
+      - "call"       : New option trade call (Index or Stock, disclaimers stripped)
+      - "commentary" : Standalone market/risk commentary (no promo/recap)
+    Returns (None, None) if the message should be skipped.
+    """
+    if not message_html:
+        return None, None
+
+    plain_full = HTML_TAG_RE.sub("", message_html).strip()
+    if not plain_full:
+        return None, None
+
+    # 1. Replies to already-forwarded calls (Active, Wait, SL, Exit, 20💥💥💥, etc.)
+    if is_reply:
+        if PROMO_OR_RECAP_RE.search(plain_full):
+            return None, None
+        cleaned = _clean_lines_with_cutoff(message_html)
+        return (cleaned, "reply") if cleaned else (None, None)
+
+    # 2. New main option call (Index Options + Stock Options)
+    if (
+        STRIKE_OPTION_RE.search(plain_full)
+        and ENTRY_RE.search(plain_full)
+    ):
+        kept_lines = []
+        for raw_line in message_html.splitlines():
+            plain_line = HTML_TAG_RE.sub("", raw_line).strip()
+
+            if not plain_line:
+                if kept_lines:
+                    kept_lines.append("")
+                continue
+
+            cleaned_line = JUNK_CUTOFF_RE.split(raw_line, maxsplit=1)[0].rstrip()
+            cleaned_plain = HTML_TAG_RE.sub("", cleaned_line).strip()
+
+            if not cleaned_plain:
+                continue
+
+            if CALL_LINE_RE.search(cleaned_plain):
+                kept_lines.append(cleaned_line)
+
+        while kept_lines and kept_lines[-1] == "":
+            kept_lines.pop()
+
+        if not kept_lines:
+            return None, None
+
+        return _close_unclosed_html_tags("\n".join(kept_lines)), "call"
+
+    # 3. Block promos, screenshot requests, handles, and performance recaps
+    if PROMO_OR_RECAP_RE.search(plain_full):
+        return None, None
+
+    # 4. Allow standalone market/risk commentary
+    if COMMENTARY_RE.search(plain_full):
+        cleaned = _clean_lines_with_cutoff(message_html)
+        return (cleaned, "commentary") if cleaned else (None, None)
+
+    return None, None
 
 
 # --------------------------------------------------
@@ -242,15 +294,15 @@ async def keep_connection_warm(session):
 
 
 # --------------------------------------------------
-# SEND TEXT & PHOTO
+# SEND TEXT & PHOTO (PER DESTINATION)
 # --------------------------------------------------
 
-async def send_text(session, text, reply_to_message_id=None):
+async def send_text(session, chat_id, text, reply_to_message_id=None):
     if not text:
         return None
 
     data = {
-        "chat_id": DESTINATION_CHAT_ID,
+        "chat_id": chat_id,
         "text": text,
         "parse_mode": "HTML"
     }
@@ -262,7 +314,7 @@ async def send_text(session, text, reply_to_message_id=None):
     return result.get("message_id") if result else None
 
 
-async def send_photo(session, photo_bytes, caption=None, reply_to_message_id=None):
+async def send_photo(session, chat_id, photo_bytes, caption=None, reply_to_message_id=None):
     """
     Sends a photo and its caption.
     Telegram photo captions have a 1024-character limit.
@@ -273,7 +325,7 @@ async def send_photo(session, photo_bytes, caption=None, reply_to_message_id=Non
     remaining_caption = caption[1024:]
 
     form = aiohttp.FormData()
-    form.add_field("chat_id", str(DESTINATION_CHAT_ID))
+    form.add_field("chat_id", str(chat_id))
     form.add_field(
         "photo",
         photo_bytes,
@@ -297,6 +349,7 @@ async def send_photo(session, photo_bytes, caption=None, reply_to_message_id=Non
     if remaining_caption.strip():
         await send_text(
             session,
+            chat_id,
             remaining_caption.strip(),
             reply_to_message_id=destination_message_id
         )
@@ -305,10 +358,47 @@ async def send_photo(session, photo_bytes, caption=None, reply_to_message_id=Non
 
 
 # --------------------------------------------------
+# STARTUP CHECK (RESTART-SAFE FREE GROUP GUARD)
+# --------------------------------------------------
+
+async def sync_free_group_status(client):
+    """
+    Checks today's messages in FREE_GROUP_ID on startup.
+    Only marks today's free call as used if an actual option call (Index or Stock)
+    was already sent (ignoring standalone market commentary).
+    """
+    global first_call_date
+    today = get_today_ist()
+    try:
+        recent = await client.get_messages(FREE_GROUP_ID, limit=20)
+        for msg in recent:
+            if not msg.date:
+                continue
+            msg_date_ist = msg.date.astimezone(IST).date()
+            if msg_date_ist < today:
+                break
+            if msg_date_ist == today and msg.message:
+                if (
+                    STRIKE_OPTION_RE.search(msg.message)
+                    and ENTRY_RE.search(msg.message)
+                ):
+                    first_call_date = today
+                    print(
+                        "Startup check: Free group already received today's call "
+                        f"({first_call_date}). Sending remaining calls to Premium only.",
+                        flush=True
+                    )
+                    break
+    except Exception as error:
+        logging.warning("Could not check Free group history on startup: %s", error)
+
+
+# --------------------------------------------------
 # MAIN AUTOMATION
 # --------------------------------------------------
 
 async def main():
+    global first_call_date
     print("Connecting to Telegram...", flush=True)
 
     client = TelegramClient(
@@ -341,8 +431,11 @@ async def main():
             return
 
         print("Bot connected:", bot_info.get("username"), flush=True)
+        print("Free Group ID:", FREE_GROUP_ID, flush=True)
+        print("Premium Group ID:", PREMIUM_GROUP_ID, flush=True)
 
         await client.start()
+        await sync_free_group_status(client)
 
         print("Personal Telegram account connected!", flush=True)
         print("Automation is running!", flush=True)
@@ -356,6 +449,7 @@ async def main():
 
         @client.on(events.NewMessage(chats=SOURCE_CHAT_ID))
         async def handle_message(event):
+            global first_call_date
             message = event.message
 
             try:
@@ -369,14 +463,14 @@ async def main():
                     if message.reply_to else None
                 )
 
-                destination_reply_id = (
+                reply_map = (
                     forwarded_call_map.get(reply_to_source_id)
                     if reply_to_source_id else None
                 )
 
-                is_tracked_reply = destination_reply_id is not None
+                is_tracked_reply = reply_map is not None
 
-                cleaned_text = clean_call(
+                cleaned_text, msg_type = clean_call(
                     original_text,
                     is_reply=is_tracked_reply
                 )
@@ -385,32 +479,65 @@ async def main():
                     logging.info("Skipped message ID: %s", message.id)
                     return
 
-                destination_message_id = None
+                # Decide target groups
+                if msg_type == "reply":
+                    # Reply goes only to the group(s) that received the original call
+                    target_chats = list(reply_map.keys())
 
+                elif msg_type == "call":
+                    today = get_today_ist()
+                    if first_call_date != today:
+                        # 1st call of the day -> Free + Premium
+                        target_chats = [FREE_GROUP_ID, PREMIUM_GROUP_ID]
+                        first_call_date = today
+                    else:
+                        # 2nd+ call of the day -> Premium only
+                        target_chats = [PREMIUM_GROUP_ID]
+
+                else:
+                    # Standalone market commentary -> Free + Premium
+                    target_chats = [FREE_GROUP_ID, PREMIUM_GROUP_ID]
+
+                photo_bytes = None
                 if message.photo:
-                    print("Photo trading call received:", message.id, flush=True)
+                    print(f"Photo ({msg_type}) received:", message.id, flush=True)
                     photo_bytes = await client.download_media(message, file=bytes)
-
                     if not photo_bytes:
                         logging.error("Could not download photo: %s", message.id)
                         return
-
-                    destination_message_id = await send_photo(
-                        session,
-                        photo_bytes,
-                        caption=cleaned_text,
-                        reply_to_message_id=destination_reply_id
-                    )
                 else:
-                    print("Text trading call received:", message.id, flush=True)
-                    destination_message_id = await send_text(
-                        session,
-                        cleaned_text,
-                        reply_to_message_id=destination_reply_id
-                    )
+                    print(f"Text ({msg_type}) received:", message.id, flush=True)
 
-                if destination_message_id:
-                    forwarded_call_map[message.id] = destination_message_id
+                # Send concurrently to all target groups
+                async def _deliver(dest_id):
+                    dest_reply_id = reply_map.get(dest_id) if reply_map else None
+                    if photo_bytes:
+                        msg_id = await send_photo(
+                            session,
+                            dest_id,
+                            photo_bytes,
+                            caption=cleaned_text,
+                            reply_to_message_id=dest_reply_id
+                        )
+                    else:
+                        msg_id = await send_text(
+                            session,
+                            dest_id,
+                            cleaned_text,
+                            reply_to_message_id=dest_reply_id
+                        )
+                    return dest_id, msg_id
+
+                results = await asyncio.gather(
+                    *(_deliver(dest_id) for dest_id in target_chats)
+                )
+
+                sent_map = {
+                    dest_id: msg_id for dest_id, msg_id in results if msg_id
+                }
+
+                if sent_map:
+                    forwarded_call_map[message.id] = sent_map
                     if len(forwarded_call_map) > MAX_TRACKED_MESSAGES:
                         forwarded_call_map.popitem(last=False)
 
@@ -418,7 +545,7 @@ async def main():
                         "Successfully forwarded:",
                         message.id,
                         "->",
-                        destination_message_id,
+                        sent_map,
                         flush=True
                     )
                 else:
