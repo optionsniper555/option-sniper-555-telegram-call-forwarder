@@ -20,17 +20,26 @@ from telethon.sessions import StringSession
 
 load_dotenv()
 
-API_ID = int(os.getenv("API_ID", "0"))
-API_HASH = os.getenv("API_HASH")
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-SOURCE_CHAT_ID = int(os.getenv("SOURCE_CHAT_ID", "0"))
-FREE_GROUP_ID = int(os.getenv("FREE_GROUP_ID", "0"))
-PREMIUM_GROUP_ID = int(os.getenv("PREMIUM_GROUP_ID", "0"))
-SESSION_STRING = os.getenv("SESSION_STRING")
+API_ID = int((os.getenv("API_ID") or "").strip() or "0")
+API_HASH = (os.getenv("API_HASH") or "").strip()
+BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
+SOURCE_CHAT_ID = int((os.getenv("SOURCE_CHAT_ID") or "").strip() or "0")
+FREE_GROUP_ID = int((os.getenv("FREE_GROUP_ID") or "").strip() or "0")
+PREMIUM_GROUP_ID = int((os.getenv("PREMIUM_GROUP_ID") or "").strip() or "0")
+SESSION_STRING = (os.getenv("SESSION_STRING") or "").strip()
 
-if not all([API_ID, API_HASH, BOT_TOKEN, SOURCE_CHAT_ID,
-            FREE_GROUP_ID, PREMIUM_GROUP_ID, SESSION_STRING]):
-    raise ValueError("Missing configuration. Check your environment variables.")
+required_vars = {
+    "API_ID": API_ID,
+    "API_HASH": API_HASH,
+    "BOT_TOKEN": BOT_TOKEN,
+    "SOURCE_CHAT_ID": SOURCE_CHAT_ID,
+    "FREE_GROUP_ID": FREE_GROUP_ID,
+    "PREMIUM_GROUP_ID": PREMIUM_GROUP_ID,
+    "SESSION_STRING": SESSION_STRING,
+}
+missing = [name for name, value in required_vars.items() if not value]
+if missing:
+    raise ValueError(f"Missing configuration: {', '.join(missing)}")
 
 BOT_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 MAX_TRACKED_MESSAGES = 1000
