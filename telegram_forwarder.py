@@ -4,7 +4,6 @@ import asyncio
 import socket
 import logging
 from collections import OrderedDict
-from datetime import datetime, timezone, timedelta
 
 import aiohttp
 from dotenv import load_dotenv
@@ -23,16 +22,20 @@ load_dotenv()
 API_ID = int((os.getenv("API_ID") or "").strip() or "0")
 API_HASH = (os.getenv("API_HASH") or "").strip()
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
-SOURCE_CHAT_ID = int((os.getenv("SOURCE_CHAT_ID") or "").strip() or "0")
+
+FREE_SOURCE_CHAT_ID = int((os.getenv("FREE_SOURCE_CHAT_ID") or "").strip() or "0")
+PREMIUM_SOURCE_CHAT_ID = int((os.getenv("PREMIUM_SOURCE_CHAT_ID") or "").strip() or "0")
 FREE_GROUP_ID = int((os.getenv("FREE_GROUP_ID") or "").strip() or "0")
 PREMIUM_GROUP_ID = int((os.getenv("PREMIUM_GROUP_ID") or "").strip() or "0")
+
 SESSION_STRING = (os.getenv("SESSION_STRING") or "").strip()
 
 required_vars = {
     "API_ID": API_ID,
     "API_HASH": API_HASH,
     "BOT_TOKEN": BOT_TOKEN,
-    "SOURCE_CHAT_ID": SOURCE_CHAT_ID,
+    "FREE_SOURCE_CHAT_ID": FREE_SOURCE_CHAT_ID,
+    "PREMIUM_SOURCE_CHAT_ID": PREMIUM_SOURCE_CHAT_ID,
     "FREE_GROUP_ID": FREE_GROUP_ID,
     "PREMIUM_GROUP_ID": PREMIUM_GROUP_ID,
     "SESSION_STRING": SESSION_STRING,
@@ -41,25 +44,29 @@ missing = [name for name, value in required_vars.items() if not value]
 if missing:
     raise ValueError(f"Missing configuration: {', '.join(missing)}")
 
+# 1-to-1 routing: Free source -> Free dest, Premium source -> Premium dest
+ROUTE_MAP = {
+    FREE_SOURCE_CHAT_ID: {
+        "dest_id": FREE_GROUP_ID,
+        "label": "FREE",
+    },
+    PREMIUM_SOURCE_CHAT_ID: {
+        "dest_id": PREMIUM_GROUP_ID,
+        "label": "PREMIUM",
+    },
+}
+
 BOT_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
-MAX_TRACKED_MESSAGES = 1000
-IST = timezone(timedelta(hours=5, minutes=30))
+MAX_TRACKED_MESSAGES = 2000
 
-# source_msg_id -> {dest_chat_id: dest_msg_id}
+# (source_chat_id, source_msg_id) -> dest_msg_id
 forwarded_call_map = OrderedDict()
-
-# Tracks the IST date when the 1st option call was sent to FREE_GROUP_ID
-first_call_date = None
 
 # Logging
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s"
 )
-
-
-def get_today_ist():
-    return datetime.now(IST).date()
 
 
 # --------------------------------------------------
@@ -85,37 +92,75 @@ CALL_LINE_RE = re.compile(
     r"|buy|sell|above|below|around|near|entry|cmp"
     r"|target|tgt|t1|t2|t3"
     r"|sl|stop\s*loss|stoploss"
+    r"|expiry|exp|lot|qty|risky|safe|btst|stbt|hero\s*zero|zero\s*hero"
     r")\b",
     re.IGNORECASE
 )
 
-# 2. Inline cutoff for disclaimers/links at the bottom of valid calls/replies
+# 2. Inline cutoff for disclaimers/links at the bottom of valid calls/replies/commentary
 JUNK_CUTOFF_RE = re.compile(
-    r"(?:https?://|www\.|\b(?:"
+    r"(?:https?://|www\.|t\.me/|wa\.me/|\b(?:"
     r"for\s+risk|risk\s+disclosures?|disclosures?|disclaimers?"
     r"|mitc|investor\s+charter|sebi|website|join|channel|visit\s+(?:our|my)"
     r")\b)",
     re.IGNORECASE
 )
 
-# 3. Promo, screenshot requests, handles, & performance recaps (BLOCK)
+# 2b. Legal/SEBI disclaimer tail stripped BEFORE promo check so valid commentary/replies
+#     carrying a standard SEBI disclosure footer + website URL aren't falsely blocked
+DISCLAIMER_TAIL_RE = re.compile(
+    r"\b(?:for\s+risk|risk\s+disclosures?|disclosures?|disclaimers?"
+    r"|mitc|investor\s+charter|sebi\s+reg(?:istered)?)\b.*$",
+    re.IGNORECASE | re.DOTALL
+)
+
+# 3. Promo, off-platform funnels, upsells, screenshot requests, handles, & recaps (BLOCK)
 PROMO_OR_RECAP_RE = re.compile(
     r"(?:@\w+|https?://|www\.|\b(?:"
     r"screenshots?|review|bhejo|performance|since\s+morning"
     r"|trades?\s+given|all\s+\d*\s*trades?\s+hit"
-    r"|profit(?:/loss)?\s+you\s+book|send\s+screenshot"
+    r"|(?:taken|took)\s+\d+\s+trades?|\d+\s+trades?\s+hit"
+    r"|profit(?:/loss)?\s+you\s+book|send\s+screenshot|profit\s+booked\s+today"
     r"|join|channel|website|dm\b|contact|fee|offer|discount"
     r"|premium\s+(?:group|channel|plan|service|membership)"
+    r"|paid\s+(?:group|channel|service|plan|member(?:ship)?)"
+    r"|vip\s+(?:group|channel|service|plan|member(?:ship)?)"
+    r"|whatsapp|wa\.me|t\.me|instagram|youtube|subscribe|telegram"
+    r"|demat|referral|account\s+open(?:ing)?|seats?\s+(?:left|limited|available)"
+    r"|course|webinar|mentorship|registration|ping\s+me|inbox|message\s+me"
+    r"|accuracy|feedback|testimonial|p\s*&\s*l|pnl"
+    r"|total\s+points|net\s+profit|capital\s+double|jackpot|recover\s+loss"
     r")\b)",
     re.IGNORECASE
 )
 
-# 4. Standalone Market Commentary (ALLOW if not promo/recap)
+# 4. Standalone Market Commentary, Watchlists, Greetings, & Trade Management (ALLOW if not promo/recap)
 COMMENTARY_RE = re.compile(
     r"\b("
-    r"market|movement|support|resistance|breakout|sideways|volatile"
+    # Market context & price action
+    r"market|movement|support|resistance|break\s*out|break\s*down|range|sideways|volatile"
     r"|capital\s+protection|no\s+trade|new\s+trade|avoid|wait\s+for"
-    r"|limited\s+risk|buffer|spike"
+    r"|limited\s+risk|buffer|spikes?"
+    r"|gap\s+up|gap\s+down|flat\s+open|expiry|zero\s*hero|hero\s*zero|btst|stbt"
+    r"|choppy|consolidation|reversal|pullback|retest|rejection|momentum"
+    r"|short\s+covering|trap|fake\s+break\s*out|whipsaw|bullish|bearish"
+    r"|theta|decay|premium\s+decay|vix|oi\s+data|day\s+high|day\s+low|vwap|zone"
+    # Watchlists & greetings
+    r"|watchlist|watch\s*list"
+    r"|good\s+morning|good\s+afternoon|good\s+evening"
+    # Standalone trade management & sizing
+    r"|active\s+first|whichever\s+active|both\s+trades?|given\s+level|early\s+buying"
+    r"|activated|triggered|not\s+active|ignore\s+(?:this|above|trade|call)|cancel(?:led|ed)?|no\s+entry|re-?entry"
+    r"|exit|square\s*off|hold|done\s+for\s+(?:the\s+)?day"
+    r"|plan\s+(?:a\s+)?trade|stop\s+(?:it\s+)?for\s+(?:today|the\s+day)|close\s+for\s+(?:today|the\s+day)"
+    r"|lot\s+(?:size|increase|change)"
+    r"|profit\s+booking|book\s+profit|book\s+full|book\s+partial|partial\s+book(?:ing)?"
+    r"|safe\s+traders?|risky\s+traders?|aggressive\s+traders?"
+    r"|small\s+qty|less\s+qty|half\s+qty|light\s+qty|1\s+lot"
+    r"|trail(?:ing)?|cost\s+to\s+cost|ctc"
+    r"|sl|stop\s*loss|stoploss|revise(?:d)?\s+sl|modify\s+sl|strict\s+sl|hit\s+sl"
+    r"|target\s+hit|all\s+done|t1|t2|t3"
+    r"|(?:\d+(?:st|nd|rd|th)|first|second|third|all)\s+targets?|target\s+\d+"
     r")\b",
     re.IGNORECASE
 )
@@ -179,7 +224,7 @@ def clean_call(message_html, is_reply=False):
     Returns (cleaned_text, msg_type) where msg_type is:
       - "reply"      : Reply to a tracked call (Active, Wait, SL, Exit, Price ticks)
       - "call"       : New option trade call (Index or Stock, disclaimers stripped)
-      - "commentary" : Standalone market/risk commentary (no promo/recap)
+      - "commentary" : Standalone market commentary, watchlists, greetings, & trade management
     Returns (None, None) if the message should be skipped.
     """
     if not message_html:
@@ -189,9 +234,12 @@ def clean_call(message_html, is_reply=False):
     if not plain_full:
         return None, None
 
+    # Remove standard SEBI/risk-disclosure tail before running promo checks
+    plain_no_disclaimer = DISCLAIMER_TAIL_RE.sub("", plain_full).strip()
+
     # 1. Replies to already-forwarded calls (Active, Wait, SL, Exit, 20💥💥💥, etc.)
     if is_reply:
-        if PROMO_OR_RECAP_RE.search(plain_full):
+        if PROMO_OR_RECAP_RE.search(plain_no_disclaimer):
             return None, None
         cleaned = _clean_lines_with_cutoff(message_html)
         return (cleaned, "reply") if cleaned else (None, None)
@@ -227,12 +275,12 @@ def clean_call(message_html, is_reply=False):
 
         return _close_unclosed_html_tags("\n".join(kept_lines)), "call"
 
-    # 3. Block promos, screenshot requests, handles, and performance recaps
-    if PROMO_OR_RECAP_RE.search(plain_full):
+    # 3. Block promos, off-platform funnels, upsells, screenshot requests, handles, & recaps
+    if PROMO_OR_RECAP_RE.search(plain_no_disclaimer):
         return None, None
 
-    # 4. Allow standalone market/risk commentary
-    if COMMENTARY_RE.search(plain_full):
+    # 4. Allow standalone market commentary, watchlists, greetings, & trade management
+    if COMMENTARY_RE.search(plain_no_disclaimer):
         cleaned = _clean_lines_with_cutoff(message_html)
         return (cleaned, "commentary") if cleaned else (None, None)
 
@@ -367,47 +415,10 @@ async def send_photo(session, chat_id, photo_bytes, caption=None, reply_to_messa
 
 
 # --------------------------------------------------
-# STARTUP CHECK (RESTART-SAFE FREE GROUP GUARD)
-# --------------------------------------------------
-
-async def sync_free_group_status(client):
-    """
-    Checks today's messages in FREE_GROUP_ID on startup.
-    Only marks today's free call as used if an actual option call (Index or Stock)
-    was already sent (ignoring standalone market commentary).
-    """
-    global first_call_date
-    today = get_today_ist()
-    try:
-        recent = await client.get_messages(FREE_GROUP_ID, limit=20)
-        for msg in recent:
-            if not msg.date:
-                continue
-            msg_date_ist = msg.date.astimezone(IST).date()
-            if msg_date_ist < today:
-                break
-            if msg_date_ist == today and msg.message:
-                if (
-                    STRIKE_OPTION_RE.search(msg.message)
-                    and ENTRY_RE.search(msg.message)
-                ):
-                    first_call_date = today
-                    print(
-                        "Startup check: Free group already received today's call "
-                        f"({first_call_date}). Sending remaining calls to Premium only.",
-                        flush=True
-                    )
-                    break
-    except Exception as error:
-        logging.warning("Could not check Free group history on startup: %s", error)
-
-
-# --------------------------------------------------
 # MAIN AUTOMATION
 # --------------------------------------------------
 
 async def main():
-    global first_call_date
     print("Connecting to Telegram...", flush=True)
 
     client = TelegramClient(
@@ -440,11 +451,11 @@ async def main():
             return
 
         print("Bot connected:", bot_info.get("username"), flush=True)
-        print("Free Group ID:", FREE_GROUP_ID, flush=True)
-        print("Premium Group ID:", PREMIUM_GROUP_ID, flush=True)
+        print(f"Route [FREE]:    {FREE_SOURCE_CHAT_ID} -> {FREE_GROUP_ID}", flush=True)
+        print(f"Route [PREMIUM]: {PREMIUM_SOURCE_CHAT_ID} -> {PREMIUM_GROUP_ID}", flush=True)
 
         await client.start()
-        await sync_free_group_status(client)
+        await client.get_dialogs()
 
         print("Personal Telegram account connected!", flush=True)
         print("Automation is running!", flush=True)
@@ -456,10 +467,16 @@ async def main():
         # HANDLE INCOMING SOURCE MESSAGES
         # ------------------------------------------
 
-        @client.on(events.NewMessage(chats=SOURCE_CHAT_ID))
+        @client.on(events.NewMessage(chats=list(ROUTE_MAP.keys())))
         async def handle_message(event):
-            global first_call_date
             message = event.message
+            source_chat_id = event.chat_id
+            route = ROUTE_MAP.get(source_chat_id)
+            if not route:
+                return
+
+            dest_chat_id = route["dest_id"]
+            route_label = route["label"]
 
             try:
                 original_text = html.unparse(
@@ -472,12 +489,12 @@ async def main():
                     if message.reply_to else None
                 )
 
-                reply_map = (
-                    forwarded_call_map.get(reply_to_source_id)
+                dest_reply_id = (
+                    forwarded_call_map.get((source_chat_id, reply_to_source_id))
                     if reply_to_source_id else None
                 )
 
-                is_tracked_reply = reply_map is not None
+                is_tracked_reply = dest_reply_id is not None
 
                 cleaned_text, msg_type = clean_call(
                     original_text,
@@ -485,87 +502,70 @@ async def main():
                 )
 
                 if not cleaned_text:
-                    logging.info("Skipped message ID: %s", message.id)
+                    logging.info(
+                        "[%s] Skipped message ID: %s",
+                        route_label,
+                        message.id
+                    )
                     return
-
-                # Decide target groups
-                if msg_type == "reply":
-                    # Reply goes only to the group(s) that received the original call
-                    target_chats = list(reply_map.keys())
-
-                elif msg_type == "call":
-                    today = get_today_ist()
-                    if first_call_date != today:
-                        # 1st call of the day -> Free + Premium
-                        target_chats = [FREE_GROUP_ID, PREMIUM_GROUP_ID]
-                        first_call_date = today
-                    else:
-                        # 2nd+ call of the day -> Premium only
-                        target_chats = [PREMIUM_GROUP_ID]
-
-                else:
-                    # Standalone market commentary -> Free + Premium
-                    target_chats = [FREE_GROUP_ID, PREMIUM_GROUP_ID]
 
                 photo_bytes = None
                 if message.photo:
-                    print(f"Photo ({msg_type}) received:", message.id, flush=True)
+                    print(
+                        f"[{route_label}] Photo ({msg_type}) received: {message.id}",
+                        flush=True
+                    )
                     photo_bytes = await client.download_media(message, file=bytes)
                     if not photo_bytes:
-                        logging.error("Could not download photo: %s", message.id)
+                        logging.error(
+                            "[%s] Could not download photo: %s",
+                            route_label,
+                            message.id
+                        )
                         return
                 else:
-                    print(f"Text ({msg_type}) received:", message.id, flush=True)
+                    print(
+                        f"[{route_label}] Text ({msg_type}) received: {message.id}",
+                        flush=True
+                    )
 
-                # Send concurrently to all target groups
-                async def _deliver(dest_id):
-                    dest_reply_id = reply_map.get(dest_id) if reply_map else None
-                    if photo_bytes:
-                        msg_id = await send_photo(
-                            session,
-                            dest_id,
-                            photo_bytes,
-                            caption=cleaned_text,
-                            reply_to_message_id=dest_reply_id
-                        )
-                    else:
-                        msg_id = await send_text(
-                            session,
-                            dest_id,
-                            cleaned_text,
-                            reply_to_message_id=dest_reply_id
-                        )
-                    return dest_id, msg_id
+                if photo_bytes:
+                    dest_msg_id = await send_photo(
+                        session,
+                        dest_chat_id,
+                        photo_bytes,
+                        caption=cleaned_text,
+                        reply_to_message_id=dest_reply_id
+                    )
+                else:
+                    dest_msg_id = await send_text(
+                        session,
+                        dest_chat_id,
+                        cleaned_text,
+                        reply_to_message_id=dest_reply_id
+                    )
 
-                results = await asyncio.gather(
-                    *(_deliver(dest_id) for dest_id in target_chats)
-                )
-
-                sent_map = {
-                    dest_id: msg_id for dest_id, msg_id in results if msg_id
-                }
-
-                if sent_map:
-                    forwarded_call_map[message.id] = sent_map
+                if dest_msg_id:
+                    forwarded_call_map[(source_chat_id, message.id)] = dest_msg_id
                     if len(forwarded_call_map) > MAX_TRACKED_MESSAGES:
                         forwarded_call_map.popitem(last=False)
 
                     print(
-                        "Successfully forwarded:",
-                        message.id,
-                        "->",
-                        sent_map,
+                        f"[{route_label}] Successfully forwarded: "
+                        f"{message.id} -> {dest_chat_id}:{dest_msg_id}",
                         flush=True
                     )
                 else:
                     logging.error(
-                        "Forwarding failed for source message: %s",
+                        "[%s] Forwarding failed for source message: %s",
+                        route_label,
                         message.id
                     )
 
             except Exception:
                 logging.exception(
-                    "Error processing source message ID: %s",
+                    "[%s] Error processing source message ID: %s",
+                    route_label,
                     message.id
                 )
 
